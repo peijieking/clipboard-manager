@@ -75,8 +75,11 @@ def add_to_history(text):
     
     for i, item in enumerate(history):
         if item['content'] == text:
-            del history[i]
-            break
+            existing_item = history.pop(i)
+            history.append(existing_item)
+            last_clipboard_change_time = time.time()
+            save_history_to_file()
+            return
     
     history.append({
         'content': text,
