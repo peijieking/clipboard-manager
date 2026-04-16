@@ -1,90 +1,222 @@
 import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+import ttkbootstrap as ttkb
+from ttkbootstrap.constants import *
 import pyperclip
 import time
 import threading
-from collections import OrderedDict
-import keyboard
+import re
+import os
+from datetime import datetime
 
-# Use OrderedDict to maintain order + uniqueness
-history = OrderedDict()
-MAX_HISTORY = 20
+history = []
+MAX_HISTORY = 100
 _clearing = False
 _copying_back = False
 current_index = 0
 auto_advance_enabled = False
 last_clipboard_change_time = 0
-_auto_advancing = False  # New flag to prevent monitor interference during auto-advance
-_last_auto_advance_text = ""  # Track what was last set by auto-advance
-_paste_sequence_started = False  # Track if we're in an active paste sequence
+_auto_advancing = False
+_last_auto_advance_text = ""
+_paste_sequence_started = False
+HISTORY_FILE = "clipboard_history.md"
 
-def monitor_clipboard(listbox):
-    """Background thread: watches clipboard & updates GUI"""
-    global _clearing, _copying_back, current_index, last_clipboard_change_time, _auto_advancing, _last_auto_advance_text, _paste_sequence_started
+def load_history_from_file():
+    global history
+    if not os.path.exists(HISTORY_FILE):
+        return
+    
+    try:
+        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+            content = f.read()
+        
+        entries = re.split(r'\n---\n', content)
+        loaded_history = []
+        
+        for entry in entries:
+            entry = entry.strip()
+            if not entry:
+                continue
+            
+            id_match = re.search(r'^##\s+Entry\s+#(\d+)', entry, re.MULTILINE)
+            time_match = re.search(r'^- Time:\s+(.+)$', entry, re.MULTILINE)
+            content_match = re.search(r'^### Content\n(.+)$', entry, re.MULTILINE | re.DOTALL)
+            
+            if id_match and time_match and content_match:
+                entry_content = content_match.group(1).strip()
+                entry_time = time_match.group(1).strip()
+                
+                loaded_history.append({
+                    'id': len(loaded_history) + 1,
+                    'content': entry_content,
+                    'timestamp': entry_time
+                })
+        
+        if loaded_history:
+            history = loaded_history[-MAX_HISTORY:]
+            for i, item in enumerate(history):
+                item['id'] = i + 1
+            print(f"Loaded {len(history)} items from {HISTORY_FILE}")
+            
+    except Exception as e:
+        print(f"Error loading history: {e}")
+
+def save_history_to_file():
+    global history
+    if not history:
+        return
+    
+    try:
+        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+            for i, item in enumerate(history):
+                f.write(f"## Entry #{item['id']}\n")
+                f.write(f"- Time: {item['timestamp']}\n")
+                f.write(f"- Length: {len(item['content'])} characters\n")
+                f.write(f"\n### Content\n")
+                f.write(f"{item['content']}\n")
+                if i < len(history) - 1:
+                    f.write("\n---\n\n")
+    except Exception as e:
+        print(f"Error saving history: {e}")
+
+def format_time(timestamp=None):
+    if timestamp is None:
+        timestamp = time.time()
+    return datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+
+def monitor_clipboard(treeview):
+    global _clearing, _copying_back, current_index, last_clipboard_change_time
+    global _auto_advancing, _last_auto_advance_text, _paste_sequence_started, history
 
     while True:
         try:
             text = pyperclip.paste()
             current_time = time.time()
             
-            # Don't process clipboard changes during auto-advance or manual copying
             if text and text.strip() and not _clearing and not _copying_back and not _auto_advancing:
                 
-                # Check if this is the same text we just set via auto-advance
                 if text == _last_auto_advance_text and current_time - last_clipboard_change_time < 3.0:
-                    print(f"Ignoring auto-advance echo: {text[:30]}...")
                     continue
                 
-                # Check if this might be a paste of existing history item
-                # If auto-advance is enabled and this text is already in history,
-                # and it happened recently after our last clipboard change,
-                # then it's likely a paste - don't re-add it
                 if (auto_advance_enabled and 
-                    text in history and 
+                    any(item['content'] == text for item in history) and 
                     current_time - last_clipboard_change_time < 2.0):
                     continue
                 
-                # If item already exists and this isn't a recent paste, move it to end
-                if text in history:
-                    del history[text]
-                   
-                else:
-                    print(f"Added to history: {text[:30]}...")
+                existing_index = None
+                for i, item in enumerate(history):
+                    if item['content'] == text:
+                        existing_index = i
+                        break
                 
-                # Add to end (most recent)
-                history[text] = True
+                if existing_index is not None:
+                    del history[existing_index]
+                else:
+                    print(f"Added to history: {text[:50]}...")
+                
+                history.append({
+                    'id': len(history) + 1,
+                    'content': text,
+                    'timestamp': format_time(current_time)
+                })
+                
                 last_clipboard_change_time = current_time
                 
-                # Keep size limited
                 while len(history) > MAX_HISTORY:
-                    history.popitem(last=False)
+                    history.pop(0)
                 
-                # Reset to start of sequence for next paste session
-                current_index = 0  # Start from the oldest item
-                _paste_sequence_started = False  # Reset paste sequence
+                for i, item in enumerate(history):
+                    item['id'] = i + 1
                 
-                # Clear the auto-advance tracking since this is a new item
+                current_index = 0
+                _paste_sequence_started = False
                 _last_auto_advance_text = ""
                 
-                # Refresh GUI
-                listbox.after(0, lambda: refresh_listbox(listbox))
+                save_history_to_file()
+                
+                treeview.after(0, lambda: refresh_treeview(treeview))
                 
         except Exception as e:
             print(f"Clipboard error: {e}")
         time.sleep(0.5)
 
+def refresh_treeview(treeview, search_term=None, use_regex=False):
+    for item in treeview.get_children():
+        treeview.delete(item)
+    
+    if not history:
+        return
+    
+    display_list = history
+    current_index_display = current_index
+    
+    if search_term and search_term.strip():
+        display_list = []
+        for item in history:
+            try:
+                if use_regex:
+                    if re.search(search_term, item['content'], re.IGNORECASE):
+                        display_list.append(item)
+                else:
+                    if search_term.lower() in item['content'].lower():
+                        display_list.append(item)
+            except re.error:
+                if search_term.lower() in item['content'].lower():
+                    display_list.append(item)
+    
+    for i, item in enumerate(reversed(display_list)):
+        display_content = item['content'][:70].replace('\n', ' ').replace('\r', '')
+        if len(item['content']) > 70:
+            display_content += "..."
+        
+        display_index = item['id']
+        actual_item_index = len(display_list) - 1 - i
+        
+        if search_term:
+            treeview.insert('', tk.END, values=(
+                display_index,
+                display_content,
+                item['timestamp']
+            ), iid=str(item['id']))
+        else:
+            treeview.insert('', tk.END, values=(
+                display_index,
+                display_content,
+                item['timestamp']
+            ), iid=str(item['id']))
+
+def show_detail(event, treeview, detail_text):
+    selection = treeview.selection()
+    if not selection:
+        return
+    
+    item_id = selection[0]
+    item_values = treeview.item(item_id, 'values')
+    if not item_values:
+        return
+    
+    display_id = int(item_values[0])
+    
+    for item in history:
+        if item['id'] == display_id:
+            detail_text.delete(1.0, tk.END)
+            detail_text.insert(tk.END, f"=== Entry #{item['id']} ===\n")
+            detail_text.insert(tk.END, f"Time: {item['timestamp']}\n")
+            detail_text.insert(tk.END, f"Length: {len(item['content'])} characters\n")
+            detail_text.insert(tk.END, f"\n=== Content ===\n\n")
+            detail_text.insert(tk.END, item['content'])
+            break
+
 def monitor_paste_events():
-    """Monitor for Ctrl+V paste events"""
     global auto_advance_enabled
     
     def on_paste():
         if auto_advance_enabled and history:
-            # Advance to next item FIRST, then let the normal paste happen
             advance_to_next_item()
-            # Small delay to ensure clipboard is updated before paste
-            return  # Let the normal Ctrl+V proceed with our updated clipboard
+            return
     
     try:
-        # Use suppress=False so the normal Ctrl+V still works after we update clipboard
+        import keyboard
         keyboard.add_hotkey("ctrl+v", on_paste, suppress=False)
         print("Paste monitoring enabled - Ctrl+V will auto-advance!")
         return True
@@ -93,159 +225,80 @@ def monitor_paste_events():
         return False
 
 def advance_to_next_item():
-    """Automatically advance to the next item in history"""
-    global current_index, _copying_back, _auto_advancing, last_clipboard_change_time, _last_auto_advance_text, _paste_sequence_started
+    global current_index, _copying_back, _auto_advancing, last_clipboard_change_time
+    global _last_auto_advance_text, _paste_sequence_started, history
     
     if not history or not auto_advance_enabled:
         return
     
-    items_list = list(history.keys())
+    items_list = history
     if len(items_list) == 0:
         return
     
-    # Move to next item BEFORE setting clipboard
     if not _paste_sequence_started:
-        # First paste: start at index 0 (oldest item)
         current_index = 0
         _paste_sequence_started = True
     else:
-        # Subsequent pastes: move to next item
         current_index = (current_index + 1) % len(items_list)
     
-    # Set flags to prevent monitor interference
     _auto_advancing = True
     _copying_back = True
     
-    current_text = items_list[current_index]
+    current_text = items_list[current_index]['content']
     
-    # Update clipboard with current item
     last_clipboard_change_time = time.time()
     _last_auto_advance_text = current_text
     pyperclip.copy(current_text)
     
-   
-    
-    # Re-enable monitoring after delay
     def re_enable():
         global _copying_back, _auto_advancing
-        time.sleep(1.2)  # Longer delay to ensure paste completes
+        time.sleep(1.2)
         _copying_back = False
         _auto_advancing = False
     
     threading.Thread(target=re_enable, daemon=True).start()
 
-def refresh_listbox(listbox):
-    """Refresh entire listbox with current history"""
-    listbox.delete(0, tk.END)
-    items_list = list(history.keys())
-    
-    if not items_list:
-        return
-    
-    # Show most recent first in display, but track actual order
-    for i, item in enumerate(reversed(items_list)):
-        display_text = item[:70] + ("..." if len(item) > 70 else "")
-        
-        # Highlight current active item (convert current_index to display order)
-        actual_item_index = len(items_list) - 1 - i  # Convert display index to actual index
-        if actual_item_index == current_index:
-            display_text = f"-> {display_text}"
-        
-        listbox.insert(tk.END, display_text)
-    
-    # Highlight the active item in the listbox
-    if items_list:
-        # Convert current_index to display index (reversed order)
-        active_display_index = len(items_list) - 1 - current_index
-        if 0 <= active_display_index < listbox.size():
-            listbox.selection_clear(0, tk.END)
-            listbox.selection_set(active_display_index)
-            listbox.see(active_display_index)
-
 def toggle_auto_advance():
-    """Toggle auto-advance mode"""
     global auto_advance_enabled, _paste_sequence_started
     auto_advance_enabled = not auto_advance_enabled
-    _paste_sequence_started = False  # Reset paste sequence when toggling
+    _paste_sequence_started = False
     
     if auto_advance_enabled:
         print("Auto-advance enabled! Each Ctrl+V will move to the next item automatically!")
-        print("   Sequence: Copy 1,2,3,4 -> Paste 1 -> Paste 2 -> Paste 3 -> Paste 4 -> Paste 1...")
     else:
         print("Auto-advance disabled - normal clipboard behavior")
     
     return auto_advance_enabled
 
-def reset_to_newest():
-    """Reset to the most recent clipboard item"""
-    global current_index, _copying_back, _auto_advancing, last_clipboard_change_time, _paste_sequence_started
-    if history:
-        current_index = len(history) - 1
-        _paste_sequence_started = False  # Reset paste sequence
-        items_list = list(history.keys())
-        newest_item = items_list[current_index]
-        
-        _copying_back = True
-        _auto_advancing = True  # Prevent monitor interference
-        last_clipboard_change_time = time.time()
-        pyperclip.copy(newest_item)
-        
-        print(f"Reset to newest: {newest_item[:50]}")
-        
-        def re_enable():
-            global _copying_back, _auto_advancing
-            time.sleep(1.0)
-            _copying_back = False
-            _auto_advancing = False
-        
-        threading.Thread(target=re_enable, daemon=True).start()
-
-def reset_to_start_sequence():
-    """Reset to start of paste sequence (oldest item)"""
-    global current_index, _copying_back, _auto_advancing, last_clipboard_change_time, _paste_sequence_started
-    if history:
-        current_index = 0  # Start from oldest
-        _paste_sequence_started = False  # Reset paste sequence
-        items_list = list(history.keys())
-        oldest_item = items_list[current_index]
-        
-        _copying_back = True
-        _auto_advancing = True  # Prevent monitor interference
-        last_clipboard_change_time = time.time()
-        pyperclip.copy(oldest_item)
-        
-        print(f"Reset to start of sequence: {oldest_item[:50]}")
-        
-        def re_enable():
-            global _copying_back, _auto_advancing
-            time.sleep(1.0)
-            _copying_back = False
-            _auto_advancing = False
-        
-        threading.Thread(target=re_enable, daemon=True).start()
-
-def copy_selected(listbox):
-    """Copy selected item back to clipboard"""
-    global _copying_back, current_index, last_clipboard_change_time, _auto_advancing, _paste_sequence_started
+def copy_selected(treeview):
+    global _copying_back, current_index, last_clipboard_change_time, _auto_advancing, _paste_sequence_started, history
     
     try:
-        selection = listbox.curselection()
+        selection = treeview.selection()
         if selection:
-            index = selection[0]
-            items_list = list(reversed(list(history.keys())))
-            selected_text = items_list[index]
+            item_id = selection[0]
+            item_values = treeview.item(item_id, 'values')
+            if not item_values:
+                return
             
-            # Update current index to match selection (convert from display order to actual order)
-            actual_index = len(history) - 1 - index
-            current_index = actual_index
-            _paste_sequence_started = False  # Reset paste sequence
+            display_id = int(item_values[0])
+            
+            selected_item = None
+            for i, item in enumerate(history):
+                if item['id'] == display_id:
+                    selected_item = item
+                    current_index = i
+                    break
+            
+            if selected_item is None:
+                return
+            
+            _paste_sequence_started = False
             
             _copying_back = True
-            _auto_advancing = True  # Prevent monitor interference
+            _auto_advancing = True
             last_clipboard_change_time = time.time()
-            pyperclip.copy(selected_text)
-            
-           
+            pyperclip.copy(selected_item['content'])
             
             def re_enable():
                 global _copying_back, _auto_advancing
@@ -258,143 +311,324 @@ def copy_selected(listbox):
     except Exception as e:
         print(f"Copy failed: {e}")
 
-def clear_history(listbox):
-    """Clear history + listbox"""
+def clear_history(treeview, detail_text):
     global history, _clearing, current_index, _paste_sequence_started
     _clearing = True
     history.clear()
     current_index = 0
     _paste_sequence_started = False
     pyperclip.copy("")
-    listbox.delete(0, tk.END)
+    
+    for item in treeview.get_children():
+        treeview.delete(item)
+    
+    detail_text.delete(1.0, tk.END)
+    detail_text.insert(tk.END, "History cleared.")
+    
+    if os.path.exists(HISTORY_FILE):
+        try:
+            os.remove(HISTORY_FILE)
+        except:
+            pass
+    
     time.sleep(0.6)
     _clearing = False
-    
 
-def on_double_click(event, listbox):
-    """Double-click to copy and set as current"""
+def perform_search(treeview, search_var, regex_var):
+    search_term = search_var.get()
+    use_regex = regex_var.get()
+    refresh_treeview(treeview, search_term, use_regex)
+
+def on_double_click(event, treeview):
     try:
-        index = listbox.nearest(event.y)
-        listbox.selection_clear(0, tk.END)
-        listbox.selection_set(index)
-        listbox.activate(index)
-        listbox.after(10, lambda: copy_selected(listbox))
+        region = treeview.identify("region", event.x, event.y)
+        if region == "cell":
+            copy_selected(treeview)
     except Exception as e:
         print(f"Double-click failed: {e}")
 
 def main():
-    root = tk.Tk()
-    root.title("Auto-Advance Clipboard Manager")
-    root.geometry("650x500")
+    load_history_from_file()
     
-    root.attributes('-topmost', True)
-    root.attributes('-alpha', 0.95)
-
-    # Title
-    title_frame = tk.Frame(root)
-    title_frame.pack(pady=10)
+    app = ttkb.Window(
+        title="Clipboard History Manager",
+        themename="flatly",
+        size=(900, 700),
+        resizable=(True, True)
+    )
     
-    title_label = tk.Label(title_frame, text="Auto-Advance Clipboard Manager", 
-                          font=("Arial", 14, "bold"))
-    title_label.pack()
-
-    # Status frame
-    status_frame = tk.Frame(root)
-    status_frame.pack(pady=5)
+    app.attributes('-topmost', True)
+    app.attributes('-alpha', 0.98)
     
-    status_label = tk.Label(status_frame, text="Auto-Advance: OFF", 
-                           font=("Arial", 11), fg="red", bg="lightyellow")
-    status_label.pack()
-
+    main_frame = ttk.Frame(app, padding=10)
+    main_frame.pack(fill=BOTH, expand=YES)
+    
+    title_label = ttk.Label(
+        main_frame, 
+        text="📋 Clipboard History Manager", 
+        font=("Segoe UI", 18, "bold")
+    )
+    title_label.pack(pady=(0, 10))
+    
+    status_frame = ttk.Frame(main_frame)
+    status_frame.pack(fill=X, pady=(0, 10))
+    
+    status_label = ttk.Label(
+        status_frame, 
+        text="Auto-Advance: OFF", 
+        font=("Segoe UI", 11),
+        bootstyle="danger"
+    )
+    status_label.pack(side=LEFT, padx=5)
+    
+    count_label = ttk.Label(
+        status_frame,
+        text=f"Items: {len(history)}/{MAX_HISTORY}",
+        font=("Segoe UI", 10)
+    )
+    count_label.pack(side=RIGHT, padx=5)
+    
     def update_status():
         status_text = "Auto-Advance: ON" if auto_advance_enabled else "Auto-Advance: OFF"
-        status_color = "green" if auto_advance_enabled else "red"
-        status_label.config(text=status_text, fg=status_color)
-        root.after(1000, update_status)  # Update every second
+        style = "success" if auto_advance_enabled else "danger"
+        status_label.config(text=status_text, bootstyle=style)
+        count_label.config(text=f"Items: {len(history)}/{MAX_HISTORY}")
+        app.after(1000, update_status)
     
     update_status()
-
-    # Listbox frame
-    frame = tk.Frame(root)
-    frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-
-    scrollbar = tk.Scrollbar(frame)
-    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-    listbox = tk.Listbox(frame, font=("Arial", 11))
-    listbox.pack(fill=tk.BOTH, expand=True)
-    listbox.config(yscrollcommand=scrollbar.set)
-    scrollbar.config(command=listbox.yview)
-    listbox.bind('<Double-1>', lambda event: on_double_click(event, listbox))
-
-    # Control buttons
-    control_frame = tk.Frame(root)
-    control_frame.pack(pady=5)
-
+    
+    search_frame = ttk.LabelFrame(main_frame, text="🔍 Search", padding=10)
+    search_frame.pack(fill=X, pady=(0, 10))
+    
+    search_var = tk.StringVar()
+    regex_var = tk.BooleanVar(value=False)
+    
+    search_entry = ttk.Entry(
+        search_frame, 
+        textvariable=search_var,
+        font=("Segoe UI", 11),
+        width=50
+    )
+    search_entry.pack(side=LEFT, fill=X, expand=YES, padx=(0, 10))
+    
+    regex_check = ttk.Checkbutton(
+        search_frame,
+        text="Regex",
+        variable=regex_var,
+        bootstyle="round-toggle"
+    )
+    regex_check.pack(side=LEFT, padx=5)
+    
+    search_btn = ttk.Button(
+        search_frame,
+        text="Search",
+        command=lambda: perform_search(treeview, search_var, regex_var),
+        bootstyle="primary"
+    )
+    search_btn.pack(side=LEFT, padx=5)
+    
+    clear_search_btn = ttk.Button(
+        search_frame,
+        text="Clear",
+        command=lambda: [search_var.set(""), refresh_treeview(treeview)],
+        bootstyle="secondary"
+    )
+    clear_search_btn.pack(side=LEFT, padx=5)
+    
+    search_entry.bind('<Return>', lambda e: perform_search(treeview, search_var, regex_var))
+    
+    paned_window = ttk.PanedWindow(main_frame, orient=VERTICAL)
+    paned_window.pack(fill=BOTH, expand=YES, pady=(0, 10))
+    
+    tree_frame = ttk.LabelFrame(main_frame, text="📜 Clipboard History", padding=5)
+    tree_frame.pack(fill=BOTH, expand=YES, pady=(0, 10))
+    
+    columns = ('#1', '#2', '#3')
+    treeview = ttk.Treeview(
+        tree_frame,
+        columns=columns,
+        show='headings',
+        height=10,
+        bootstyle="primary"
+    )
+    
+    treeview.heading('#1', text='#', anchor=CENTER)
+    treeview.heading('#2', text='Content', anchor=W)
+    treeview.heading('#3', text='Time', anchor=CENTER)
+    
+    treeview.column('#1', width=50, anchor=CENTER, stretch=NO)
+    treeview.column('#2', width=500, anchor=W, stretch=YES)
+    treeview.column('#3', width=150, anchor=CENTER, stretch=NO)
+    
+    tree_scroll_y = ttk.Scrollbar(tree_frame, orient=VERTICAL, command=treeview.yview)
+    tree_scroll_x = ttk.Scrollbar(tree_frame, orient=HORIZONTAL, command=treeview.xview)
+    treeview.configure(yscrollcommand=tree_scroll_y.set, xscrollcommand=tree_scroll_x.set)
+    
+    treeview.grid(row=0, column=0, sticky=NSEW)
+    tree_scroll_y.grid(row=0, column=1, sticky=NS)
+    tree_scroll_x.grid(row=1, column=0, sticky=EW)
+    
+    tree_frame.grid_rowconfigure(0, weight=1)
+    tree_frame.grid_columnconfigure(0, weight=1)
+    
+    detail_frame = ttk.LabelFrame(main_frame, text="📝 Detail View", padding=5)
+    detail_frame.pack(fill=BOTH, expand=YES, pady=(0, 10))
+    
+    detail_text = scrolledtext.ScrolledText(
+        detail_frame,
+        font=("Consolas", 10),
+        wrap=tk.WORD,
+        height=8,
+        bg='#f8f9fa',
+        fg='#212529'
+    )
+    detail_text.pack(fill=BOTH, expand=YES)
+    detail_text.insert(tk.END, "Click on an item in the list to see details...")
+    
+    treeview.bind('<<TreeviewSelect>>', lambda e: show_detail(e, treeview, detail_text))
+    treeview.bind('<Double-1>', lambda e: on_double_click(e, treeview))
+    
+    control_frame = ttk.Frame(main_frame)
+    control_frame.pack(fill=X, pady=(0, 5))
+    
     def toggle_button():
         enabled = toggle_auto_advance()
-        toggle_advance_btn.config(
-            text="Disable Auto-Advance" if enabled else "Enable Auto-Advance",
-            bg="lightgreen" if enabled else "lightcoral"
-        )
-        refresh_listbox(listbox)  # Update display
-
-    toggle_advance_btn = tk.Button(control_frame, text="Enable Auto-Advance", 
-                                  command=toggle_button, 
-                                  bg='lightcoral', font=("Arial", 10, "bold"))
-    toggle_advance_btn.pack(side=tk.LEFT, padx=5)
-
-    reset_btn = tk.Button(control_frame, text="Reset to Newest", 
-                         command=lambda: [reset_to_newest(), root.after(100, lambda: refresh_listbox(listbox))], 
-                         bg='lightyellow')
-    reset_btn.pack(side=tk.LEFT, padx=5)
-
-    # New button to reset to start of sequence
-    reset_sequence_btn = tk.Button(control_frame, text="Reset to Start", 
-                                  command=lambda: [reset_to_start_sequence(), root.after(100, lambda: refresh_listbox(listbox))], 
-                                  bg='lightgreen')
-    reset_sequence_btn.pack(side=tk.LEFT, padx=5)
-
-    # Standard buttons
-    btn_frame = tk.Frame(root)
-    btn_frame.pack(pady=5)
-
-    copy_btn = tk.Button(btn_frame, text="Copy Selected", 
-                        command=lambda: [copy_selected(listbox), root.after(100, lambda: refresh_listbox(listbox))], 
-                        bg='lightblue')
-    copy_btn.pack(side=tk.LEFT, padx=5)
-
-    clear_btn = tk.Button(btn_frame, text="Clear History", 
-                         command=lambda: clear_history(listbox), bg='lightcoral')
-    clear_btn.pack(side=tk.LEFT, padx=5)
-
-    quit_btn = tk.Button(btn_frame, text="Quit", command=root.destroy, bg='lightgray')
-    quit_btn.pack(side=tk.LEFT, padx=5)
-
-    # Instructions
+        btn_text = "Disable Auto-Advance" if enabled else "Enable Auto-Advance"
+        btn_style = "success" if enabled else "danger"
+        toggle_advance_btn.config(text=btn_text, bootstyle=btn_style)
+        refresh_treeview(treeview)
+    
+    toggle_advance_btn = ttk.Button(
+        control_frame,
+        text="Enable Auto-Advance",
+        command=toggle_button,
+        bootstyle="danger"
+    )
+    toggle_advance_btn.pack(side=LEFT, padx=5)
+    
+    def reset_to_newest():
+        global current_index, _copying_back, _auto_advancing, last_clipboard_change_time, _paste_sequence_started, history
+        if history:
+            current_index = len(history) - 1
+            _paste_sequence_started = False
+            newest_item = history[current_index]
+            
+            _copying_back = True
+            _auto_advancing = True
+            last_clipboard_change_time = time.time()
+            pyperclip.copy(newest_item['content'])
+            
+            print(f"Reset to newest: {newest_item['content'][:50]}")
+            
+            def re_enable():
+                global _copying_back, _auto_advancing
+                time.sleep(1.0)
+                _copying_back = False
+                _auto_advancing = False
+            
+            threading.Thread(target=re_enable, daemon=True).start()
+    
+    reset_btn = ttk.Button(
+        control_frame,
+        text="Reset to Newest",
+        command=lambda: [reset_to_newest(), app.after(100, lambda: refresh_treeview(treeview))],
+        bootstyle="info"
+    )
+    reset_btn.pack(side=LEFT, padx=5)
+    
+    def reset_to_start_sequence():
+        global current_index, _copying_back, _auto_advancing, last_clipboard_change_time, _paste_sequence_started, history
+        if history:
+            current_index = 0
+            _paste_sequence_started = False
+            oldest_item = history[current_index]
+            
+            _copying_back = True
+            _auto_advancing = True
+            last_clipboard_change_time = time.time()
+            pyperclip.copy(oldest_item['content'])
+            
+            print(f"Reset to start of sequence: {oldest_item['content'][:50]}")
+            
+            def re_enable():
+                global _copying_back, _auto_advancing
+                time.sleep(1.0)
+                _copying_back = False
+                _auto_advancing = False
+            
+            threading.Thread(target=re_enable, daemon=True).start()
+    
+    reset_sequence_btn = ttk.Button(
+        control_frame,
+        text="Reset to Start",
+        command=lambda: [reset_to_start_sequence(), app.after(100, lambda: refresh_treeview(treeview))],
+        bootstyle="success"
+    )
+    reset_sequence_btn.pack(side=LEFT, padx=5)
+    
+    btn_frame = ttk.Frame(main_frame)
+    btn_frame.pack(fill=X, pady=5)
+    
+    copy_btn = ttk.Button(
+        btn_frame,
+        text="📋 Copy Selected",
+        command=lambda: [copy_selected(treeview), app.after(100, lambda: refresh_treeview(treeview))],
+        bootstyle="primary"
+    )
+    copy_btn.pack(side=LEFT, padx=5)
+    
+    save_btn = ttk.Button(
+        btn_frame,
+        text="💾 Save History",
+        command=lambda: [save_history_to_file(), messagebox.showinfo("Saved", f"History saved to {HISTORY_FILE}")],
+        bootstyle="info"
+    )
+    save_btn.pack(side=LEFT, padx=5)
+    
+    clear_btn = ttk.Button(
+        btn_frame,
+        text="🗑️ Clear History",
+        command=lambda: clear_history(treeview, detail_text),
+        bootstyle="danger"
+    )
+    clear_btn.pack(side=LEFT, padx=5)
+    
+    quit_btn = ttk.Button(
+        btn_frame,
+        text="❌ Quit",
+        command=app.destroy,
+        bootstyle="secondary"
+    )
+    quit_btn.pack(side=LEFT, padx=5)
+    
+    instructions_frame = ttk.LabelFrame(main_frame, text="📖 Instructions", padding=10)
+    instructions_frame.pack(fill=X, pady=5)
+    
     instructions = [
-        "Instructions:",
-        "1. Copy multiple items (1, 2, 3, 4)",
-        "2. Enable Auto-Advance mode", 
-        "3. Go where you want to paste",
-        "4. Press Ctrl+V repeatedly: pastes 1, then 2, then 3, then 4, then cycles..."
+        "• Copy any text, and it will be automatically added to the history",
+        "• Double-click an item to copy it back to clipboard",
+        "• Single-click an item to view its full content in the detail panel",
+        "• Use the search box to filter items (supports regex when checked)",
+        "• Enable Auto-Advance to cycle through items with Ctrl+V",
+        f"• History is automatically saved to {HISTORY_FILE}"
     ]
     
     for instruction in instructions:
-        info_label = tk.Label(root, text=instruction, font=("Arial", 9), fg="gray")
-        info_label.pack()
-
-    # Start monitoring threads
-    threading.Thread(target=monitor_clipboard, args=(listbox,), daemon=True).start()
+        ttk.Label(
+            instructions_frame,
+            text=instruction,
+            font=("Segoe UI", 9)
+        ).pack(anchor=W)
     
-    # Try to monitor paste events
+    refresh_treeview(treeview)
+    
+    threading.Thread(target=monitor_clipboard, args=(treeview,), daemon=True).start()
+    
     paste_monitoring = monitor_paste_events()
     if not paste_monitoring:
-        pass  # No action needed if paste monitoring fails
-        
-
-
-    root.mainloop()
+        pass
+    
+    app.mainloop()
 
 if __name__ == "__main__":
     main()
